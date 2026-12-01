@@ -4,18 +4,33 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable, Coroutine, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from functools import partial
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import call as mock_call
 
 import pytest
-from yalexs_ble import Commands, OperationError, PushLock, YaleXSBLEError
-from yalexs_ble.session import Session
+from bleak.exc import BleakDBusError, BleakError
+from yalexs_ble import (
+    AuthError,
+    Commands,
+    DisconnectedError,
+    NotRunningError,
+    OperationError,
+    PushLock,
+    ResultUnknownError,
+    YaleXSBLEError,
+)
+from yalexs_ble.lock import Lock
+from yalexs_ble.session import ResponseError, Session
 from yalexs_ble.util import _simple_checksum
 
+import yalexs_ble_credentials
 from yalexs_ble_credentials import (
+    _LOST_LINK_RERUNS,
     KeycodeError,
     clear_keycode,
     get_keycode,
@@ -90,6 +105,16 @@ def _frames(*frames: bytes) -> Answer:
 _unanswered = _frames()
 
 
+@dataclass(frozen=True)
+class _LinkLost:
+    """Answer with nothing and drop the link; stop first stops the PushLock."""
+
+    stop: bool = False
+
+    def __call__(self, _frame: bytes) -> list[bytes]:
+        return []
+
+
 @contextmanager
 def _lock_answering(
     *answers: Answer,
@@ -97,7 +122,8 @@ def _lock_answering(
     """A running PushLock on a real Lock and Session whose nth write gets answers[n].
 
     The client is a mock, the frames are not encrypted, and the wait for a reply
-    lasts 0.05 s.
+    lasts 0.05 s. A connect after the link was dropped makes a new Lock and Session
+    on the same client; the Session yielded is the first.
     """
     push_lock = PushLock(
         address="aa:bb:cc:dd:ee:30",
@@ -108,32 +134,51 @@ def _lock_answering(
     push_lock._name = "Test Lock"
     push_lock._running = True
     push_lock._ble_device = MagicMock(address=push_lock.address)
-    lock = push_lock._get_lock_instance()
     client = MagicMock(
         is_connected=True, disconnect=AsyncMock(), write_gatt_char=AsyncMock()
     )
-    session = Session(
-        client,
-        push_lock.name,
-        lock._lock,
-        lock._disconnected_futures,
-        lock._failed_write_disconnects,
-        lock._internal_state_callback,
-    )
-    session.cipher_encrypt = MagicMock(update=bytes)
-    lock.client = client
-    lock.session = session
-    lock.secure_session = MagicMock()
-    push_lock._client = lock
+
+    def connect() -> Lock:
+        lock = push_lock._get_lock_instance()
+        session = Session(
+            client,
+            push_lock.name,
+            lock._lock,
+            lock._disconnected_futures,
+            lock._failed_write_disconnects,
+            lock._internal_state_callback,
+        )
+        session.cipher_encrypt = MagicMock(update=bytes)
+        lock.client = client
+        lock.session = session
+        lock.secure_session = MagicMock()
+        push_lock._client = lock
+        return lock
+
+    async def ensure_connected() -> Lock:
+        return push_lock._client or connect()
+
+    session = connect().session
+    assert session is not None
     pending = iter(answers)
 
     def write(_char: object, frame: bytes, _response: bool) -> None:
-        for reply in next(pending)(frame):
-            session._notify(0, bytearray(reply))
+        lock = push_lock._client
+        assert lock is not None
+        assert lock.session is not None
+        answer = next(pending)
+        if isinstance(answer, _LinkLost):
+            if answer.stop:
+                push_lock._running = False
+            lock.disconnected()
+        for reply in answer(frame):
+            lock.session._notify(0, bytearray(reply))
 
     client.write_gatt_char.side_effect = write
     with (
-        patch.object(push_lock, "_ensure_connected", AsyncMock(return_value=lock)),
+        patch.object(
+            push_lock, "_ensure_connected", AsyncMock(side_effect=ensure_connected)
+        ),
         patch("yalexs_ble.util.asyncio_timeout", lambda _: asyncio.timeout(0.05)),
     ):
         yield push_lock, session, client
@@ -753,3 +798,261 @@ async def test_a_late_clear_reply_is_taken_by_a_later_clear() -> None:
             await clear_keycode(push_lock, 9)
 
     assert len(_written(client)) == 2
+
+
+# ---------------------------------------------------------------------------
+# The re-run after a lost link
+# ---------------------------------------------------------------------------
+
+# The errors after which a call runs again once its operation was called, and
+# whether the call pauses before it.
+_RERUN_ERRORS_AND_PAUSES = [
+    pytest.param(lambda: DisconnectedError("link lost"), True, id="DisconnectedError"),
+    pytest.param(lambda: ResponseError("invalid reply"), False, id="ResponseError"),
+    pytest.param(lambda: BleakError("GATT write failed"), False, id="BleakError"),
+    pytest.param(
+        lambda: BleakDBusError("org.bluez.Error.Failed", []),
+        True,
+        id="BleakDBusError",
+    ),
+    pytest.param(EOFError, False, id="EOFError"),
+    pytest.param(BrokenPipeError, False, id="BrokenPipeError"),
+    pytest.param(AttributeError, False, id="AttributeError"),
+]
+_RERUN_ERRORS = [
+    pytest.param(param.values[0], id=param.id) for param in _RERUN_ERRORS_AND_PAUSES
+]
+
+# A run of a faked lease_lock(): whether it calls operation, and the error it then
+# raises, or None to return what operation returns.
+Run = tuple[bool, BaseException | None]
+
+
+def _after(error: BaseException | None = None) -> Run:
+    return (True, error)
+
+
+def _before(error: BaseException) -> Run:
+    return (False, error)
+
+
+@contextmanager
+def _no_pause() -> Iterator[AsyncMock]:
+    """Replace the pause before a re-run; the mock records each one."""
+    sleep = AsyncMock()
+    with patch.object(yalexs_ble_credentials, "asyncio", MagicMock(sleep=sleep)):
+        yield sleep
+
+
+@contextmanager
+def _leases(*runs: Run) -> Iterator[tuple[PushLock, AsyncMock, AsyncMock]]:
+    """A PushLock whose nth lease_lock() call runs runs[n], and the pause's mock.
+
+    An operation called there gets _reply(frame) for each frame.
+    """
+    pending = iter(runs)
+
+    async def exchange(command: bytes, reply: object) -> tuple[bytes, None]:
+        return _reply(command), None
+
+    async def lease_lock(
+        _name: str, operation: Callable[[Any], Awaitable[object]]
+    ) -> object:
+        calls, error = next(pending)
+        result = await operation(MagicMock(exchange=exchange)) if calls else None
+        if error is not None:
+            raise error
+        return result
+
+    with (
+        _lock_answering() as (push_lock, _session, _client),
+        patch.object(
+            push_lock, "lease_lock", AsyncMock(side_effect=lease_lock)
+        ) as leases,
+        _no_pause() as sleep,
+    ):
+        yield push_lock, leases, sleep
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("call", "args"), _CALLS)
+@pytest.mark.parametrize("error", _RERUN_ERRORS)
+async def test_an_error_in_the_retry_set_after_the_operation_was_called_runs_again(
+    call: Call, args: tuple[Any, ...], error: Callable[[], BaseException]
+) -> None:
+    runs = [_after(error()) for _ in range(_LOST_LINK_RERUNS)] + [_after()]
+    with _leases(*runs) as (push_lock, leases, _sleep):
+        await call(push_lock, *args)
+
+    assert [c.args[0] for c in leases.await_args_list] == [call.__name__] * len(runs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", _RERUN_ERRORS)
+@pytest.mark.parametrize("later", [False, True], ids=["first-run", "later-run"])
+async def test_an_error_before_the_operation_was_called_is_raised_at_once(
+    error: Callable[[], BaseException],
+    later: bool,
+) -> None:
+    """With later, the error ends a run after the first while one more is allowed."""
+    earlier = [_after(DisconnectedError("link lost"))] * _LOST_LINK_RERUNS * later
+    raised_error = error()
+    with (
+        patch.object(
+            yalexs_ble_credentials, "_LOST_LINK_RERUNS", _LOST_LINK_RERUNS + later
+        ),
+        _leases(*earlier, _before(raised_error)) as (push_lock, leases, _sleep),
+        pytest.raises(type(raised_error)) as raised,
+    ):
+        await clear_keycode(push_lock, 1)
+
+    assert raised.value is raised_error
+    assert leases.await_count == len(earlier) + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(lambda: TimeoutError("lock did not answer"), id="TimeoutError"),
+        pytest.param(
+            lambda: KeycodeError(Commands.KEYCODE_CLEAR, OperationError(0x06)),
+            id="KeycodeError",
+        ),
+        pytest.param(lambda: AuthError("wrong key"), id="AuthError"),
+        pytest.param(lambda: ResultUnknownError("stopped"), id="ResultUnknownError"),
+        pytest.param(lambda: ValueError("bad value"), id="ValueError"),
+    ],
+)
+async def test_an_error_outside_the_retry_set_is_raised_without_a_re_run(
+    error: Callable[[], BaseException],
+) -> None:
+    raised_error = error()
+    with (
+        _leases(_after(raised_error)) as (push_lock, leases, _sleep),
+        pytest.raises(type(raised_error)) as raised,
+    ):
+        await clear_keycode(push_lock, 1)
+
+    assert raised.value is raised_error
+    leases.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", _RERUN_ERRORS)
+async def test_the_last_run_raises_its_error(
+    error: Callable[[], BaseException],
+) -> None:
+    errors = [error() for _ in range(_LOST_LINK_RERUNS + 1)]
+    with (
+        _leases(*map(_after, errors)) as (push_lock, leases, _sleep),
+        pytest.raises(type(errors[-1])) as raised,
+    ):
+        await clear_keycode(push_lock, 1)
+
+    assert raised.value is errors[-1]
+    assert leases.await_count == len(errors)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error", "pauses"), _RERUN_ERRORS_AND_PAUSES)
+async def test_a_re_run_pauses_after_a_disconnect_or_a_dbus_error_only(
+    error: Callable[[], BaseException], pauses: bool
+) -> None:
+    runs = [_after(error()) for _ in range(_LOST_LINK_RERUNS)] + [_after()]
+    with _leases(*runs) as (push_lock, _leases_mock, sleep):
+        await clear_keycode(push_lock, 1)
+
+    assert sleep.await_args_list == [mock_call(0.25)] * _LOST_LINK_RERUNS * pauses
+
+
+@pytest.mark.asyncio
+async def test_a_stop_before_a_later_run_is_unknown() -> None:
+    stopped = NotRunningError("Test Lock: clear_keycode not possible")
+    with (
+        _leases(_after(DisconnectedError("link lost")), _before(stopped)) as (
+            push_lock,
+            leases,
+            _sleep,
+        ),
+        pytest.raises(ResultUnknownError) as raised,
+    ):
+        await clear_keycode(push_lock, 1)
+
+    assert str(raised.value) == (
+        "Test Lock: stopped during clear_keycode; its result is unknown"
+    )
+    assert raised.value.__cause__ is stopped
+    assert leases.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_set_keycode_runs_again_from_its_first_frame_on_a_new_link(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    answers: list[Answer] = [_LinkLost(), _answer(), _answer(), _answer()]
+    with (
+        caplog.at_level(logging.DEBUG),
+        _no_pause(),
+        _lock_answering(*answers) as (push_lock, session, client),
+    ):
+        await set_keycode(push_lock, 200, "135790")
+
+        assert push_lock._client is not None
+        assert push_lock._client.session is not session
+        assert push_lock._ensure_connected.await_count == 2  # type: ignore[attr-defined]
+    written = _written(client)
+    assert [frame[0x01] for frame in written] == [0x27, 0x27, 0x2B, 0x2C]
+    assert written[1] == written[0]
+    assert (
+        "Test Lock: running set_keycode again after DisconnectedError"
+        in caplog.messages
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_call_after_a_call_stopped_in_flight_is_not_running() -> None:
+    """Its first run raises NotRunningError as it is."""
+    with (
+        _no_pause(),
+        _lock_answering(_LinkLost(stop=True)) as (push_lock, _session, client),
+    ):
+        with pytest.raises(ResultUnknownError):
+            await clear_keycode(push_lock, 1)
+        with pytest.raises(NotRunningError) as raised:
+            await clear_keycode(push_lock, 1)
+
+        push_lock._ensure_connected.assert_awaited_once()  # type: ignore[attr-defined]
+    assert str(raised.value) == (
+        "Test Lock: clear_keycode not possible because not running"
+    )
+    assert len(_written(client)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_call_stopped_during_the_connect_of_its_re_run_is_unknown() -> None:
+    with (
+        _no_pause(),
+        _lock_answering(_LinkLost()) as (push_lock, _session, client),
+    ):
+        ensure_connected: AsyncMock = push_lock._ensure_connected  # type: ignore[assignment]
+        connect = ensure_connected.side_effect
+        connects_made = 0
+
+        async def stopped_while_reconnecting() -> Lock:
+            nonlocal connects_made
+            connects_made += 1
+            if connects_made == 2:
+                push_lock._running = False
+            return await connect()
+
+        ensure_connected.side_effect = stopped_while_reconnecting
+        with pytest.raises(ResultUnknownError) as raised:
+            await clear_keycode(push_lock, 1)
+
+    assert str(raised.value) == (
+        "Test Lock: stopped during clear_keycode; its result is unknown"
+    )
+    assert isinstance(raised.value.__cause__, NotRunningError)
+    assert connects_made == 2
+    assert len(_written(client)) == 1

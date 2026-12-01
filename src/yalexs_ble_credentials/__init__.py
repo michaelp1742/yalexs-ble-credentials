@@ -2,19 +2,32 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from itertools import takewhile
+from typing import TypeVar
 
+from bleak.exc import BleakDBusError
+from bleak_retry_connector import BLEAK_RETRY_EXCEPTIONS
 from yalexs_ble import (
     Commands,
+    DisconnectedError,
     LeasedLock,
     Magic,
+    NotRunningError,
     OperationError,
     PushLock,
+    ResultUnknownError,
     YaleXSBLEError,
     response_matcher,
 )
+from yalexs_ble.session import ResponseError
+
+_LOGGER = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 __version__ = "0.1.0"
 
@@ -54,6 +67,13 @@ _KEYCODE_RESULT_OPCODES = frozenset(
 # of the vendor's apps compares the credential type at byte 13.
 _KEYCODE_SCHEDULE_REPLY_FIELDS = (slice(0x04, 0x0D), slice(0x0E, 0x10))
 _OPERATION_ERRORS = {error.value: error for error in OperationError}
+
+# How many times a PIN call runs again, each time on a new lease, after a lost link.
+_LOST_LINK_RERUNS = 1
+# yalexs-ble's RETRYABLE_EXCEPTIONS, the errors its commands retry.
+_RERUN_EXCEPTIONS = (DisconnectedError, ResponseError, *BLEAK_RETRY_EXCEPTIONS)
+# yalexs-ble's RETRY_BACKOFF_EXCEPTIONS, after which its commands pause 0.25 s.
+_RERUN_BACKOFF_EXCEPTIONS = (BleakDBusError, DisconnectedError)
 
 
 class KeycodeError(YaleXSBLEError):
@@ -186,19 +206,63 @@ async def _send_keycode(
     return reply
 
 
+async def _lease_with_reruns(
+    push_lock: PushLock, name: str, operation: Callable[[LeasedLock], Awaitable[_T]]
+) -> _T:
+    """Return what operation returns in a lease named name.
+
+    A run that called operation and raised an error of _RERUN_EXCEPTIONS other than
+    TimeoutError is followed by a run on a new lease, at most _LOST_LINK_RERUNS times.
+    """
+    called = False
+
+    async def run(leased: LeasedLock) -> _T:
+        nonlocal called
+        called = True
+        return await operation(leased)
+
+    reruns = 0
+    while True:
+        try:
+            return await push_lock.lease_lock(name, run)
+        except NotRunningError as err:
+            if not reruns:
+                raise
+            raise ResultUnknownError(
+                f"{push_lock.name}: stopped during {name}; its result is unknown"
+            ) from err
+        # A TimeoutError is outside the re-run set, as yalexs-ble's commands do not
+        # send a command again after one.
+        except TimeoutError:
+            raise
+        except _RERUN_EXCEPTIONS as err:
+            if not called or reruns == _LOST_LINK_RERUNS:
+                raise
+            _LOGGER.debug(
+                "%s: running %s again after %s",
+                push_lock.name,
+                name,
+                type(err).__name__,
+            )
+            if isinstance(err, _RERUN_BACKOFF_EXCEPTIONS):
+                await asyncio.sleep(0.25)
+        called = False
+        reruns += 1
+
+
 async def _send_in_lease(
     push_lock: PushLock,
     name: str,
     commands: Sequence[bytearray],
     fields: tuple[slice, ...] | None = None,
 ) -> None:
-    """Send commands in order in one lease named name."""
+    """Send commands in order in each lease named name that _lease_with_reruns takes."""
 
     async def operation(leased: LeasedLock) -> None:
         for command in commands:
             await _send_keycode(leased, command, fields)
 
-    await push_lock.lease_lock(name, operation)
+    await _lease_with_reruns(push_lock, name, operation)
 
 
 async def get_keycode(push_lock: PushLock, slot: int) -> str | None:
@@ -212,7 +276,7 @@ async def get_keycode(push_lock: PushLock, slot: int) -> str | None:
         reply = await _send_keycode(leased, command)
         return _decode_keycode_pin(reply[0x06:0x0D])
 
-    return await push_lock.lease_lock("get_keycode", operation)
+    return await _lease_with_reruns(push_lock, "get_keycode", operation)
 
 
 async def clear_keycode(push_lock: PushLock, slot: int, pin: str | None = None) -> None:
