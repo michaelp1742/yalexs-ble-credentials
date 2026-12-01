@@ -1,3 +1,257 @@
 """PIN calls for Yale and August locks over yalexs-ble."""
 
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Sequence
+from itertools import takewhile
+
+from yalexs_ble import (
+    Commands,
+    LeasedLock,
+    Magic,
+    OperationError,
+    PushLock,
+    YaleXSBLEError,
+    response_matcher,
+)
+
 __version__ = "0.1.0"
+
+__all__ = [
+    "KEYCODE_CREDENTIAL_ALL",
+    "KEYCODE_CREDENTIAL_PIN",
+    "KeycodeError",
+    "clear_keycode",
+    "get_keycode",
+    "set_keycode",
+    "set_keycode_schedule",
+]
+
+_KEYCODE_ACCESS_ALWAYS = 0x80
+KEYCODE_CREDENTIAL_PIN = 0x00
+# The value of LockCred.ALL, the credential type set_keycode_schedule sends by default.
+KEYCODE_CREDENTIAL_ALL = 0xFF
+_KEYCODE_MAX_SLOT = 0xFFFF
+_KEYCODE_PIN_BYTES = 7
+_KEYCODE_MAX_DIGITS = _KEYCODE_PIN_BYTES * 2
+# The offset of the byte that holds a keycode reply's result.
+_RESULT_BYTE = 0x0F
+
+# The fields of a keycode reply that must equal the command's, by opcode.
+_KEYCODE_REPLY_FIELDS: dict[int, tuple[slice, ...]] = {
+    Commands.KEYCODE_SET: (slice(0x04, 0x0B),),
+    Commands.KEYCODE_ACCESS: (slice(0x04, 0x0D),),
+    Commands.KEYCODE_COMMIT: (slice(0x0B, 0x0E),),
+    Commands.KEYCODE_GET: (slice(0x04, 0x06),),
+    Commands.KEYCODE_CLEAR: (),
+}
+# The keycode replies that hold a result at byte 15.
+_KEYCODE_RESULT_OPCODES = frozenset(
+    {Commands.KEYCODE_CLEAR, Commands.KEYCODE_COMMIT, Commands.KEYCODE_GET}
+)
+# set_keycode_schedule's reply must also return the slot at bytes 14 and 15; neither
+# of the vendor's apps compares the credential type at byte 13.
+_KEYCODE_SCHEDULE_REPLY_FIELDS = (slice(0x04, 0x0D), slice(0x0E, 0x10))
+_OPERATION_ERRORS = {error.value: error for error in OperationError}
+
+
+class KeycodeError(YaleXSBLEError):
+    """The lock reported a non-zero result for a keycode command."""
+
+    def __init__(self, command: Commands, error: OperationError | int) -> None:
+        self.command = command
+        self.error = error
+        name = error.name if isinstance(error, OperationError) else "unknown error"
+        super().__init__(f"{command.name} failed: {name} (0x{error:02X})")
+
+
+def _validate_keycode_slot(slot: int) -> None:
+    """Raise ValueError for a slot that does not fit in two bytes (0 to 0xFFFF)."""
+    if not 0 <= slot <= _KEYCODE_MAX_SLOT:
+        raise ValueError(
+            f"Keycode slot out of range (0 to 0x{_KEYCODE_MAX_SLOT:X}): {slot}"
+        )
+
+
+def _validate_credential_type(credential_type: int) -> None:
+    """Raise ValueError for a credential type that does not fit one unsigned byte."""
+    if not 0 <= credential_type <= 0xFF:
+        raise ValueError(
+            "Credential type is not an unsigned one-byte value (0 to 0xFF): "
+            f"{credential_type}"
+        )
+
+
+def _encode_keycode_pin(pin: str) -> bytes:
+    """Pack a keypad PIN as BCD, first digit in the high nibble, padded with 0xF."""
+    if not re.fullmatch(f"[0-9]{{1,{_KEYCODE_MAX_DIGITS}}}", pin):
+        raise ValueError(f"PIN must be 1-{_KEYCODE_MAX_DIGITS} digits (0-9): {pin!r}")
+    return bytes.fromhex(pin.ljust(_KEYCODE_MAX_DIGITS, "f"))
+
+
+def _decode_keycode_pin(data: bytes) -> str | None:
+    """Unpack a BCD keypad PIN padded with 0xF; None for an empty slot.
+
+    Raises ValueError for a field that is not digits followed by padding.
+    """
+    pin = data.hex().rstrip("f")
+    if pin and not pin.isdigit():
+        raise ValueError("Malformed PIN field")
+    return pin or None
+
+
+def _keycode_digits(key: bytes | bytearray) -> str:
+    """Return a keycode key's PIN digits, its nibbles before the first one above 9."""
+    return "".join(takewhile(str.isdigit, key.hex()))
+
+
+def _require_lease(push_lock: PushLock, name: str) -> None:
+    """Raise NotImplementedError when push_lock's options lack the lease key."""
+    if "lease" not in push_lock.supported_options():
+        raise NotImplementedError(
+            f"{name} needs the lease key in PushLock.supported_options(), "
+            "which this yalexs-ble lacks"
+        )
+
+
+def _command(opcode: Commands) -> bytearray:
+    """Return the 18-byte frame of opcode, laid out as Session.build_command does."""
+    command = bytearray(18)
+    command[0x00] = Magic.COMMAND
+    command[0x01] = opcode
+    command[0x10] = 0x02
+    return command
+
+
+def _keycode_slot_command(opcode: Commands, key: bytes, slot: int) -> bytearray:
+    """Build the CLEAR or COMMIT frame: key, slot and credential type."""
+    command = _command(opcode)
+    command[0x04:0x0B] = key
+    command[0x0B] = slot & 0xFF
+    command[0x0C] = KEYCODE_CREDENTIAL_PIN
+    command[0x0D] = slot >> 8
+    return command
+
+
+def _keycode_access_command(credential_type: int) -> bytearray:
+    """Build an always-valid KEYCODE_ACCESS frame for credential_type."""
+    command = _command(Commands.KEYCODE_ACCESS)
+    command[0x0C] = _KEYCODE_ACCESS_ALWAYS
+    command[0x0D] = credential_type
+    return command
+
+
+def _keycode_reply_matcher(
+    command: bytearray, fields: tuple[slice, ...] | None = None
+) -> Callable[[bytes], bool]:
+    """Match a keycode command's reply on the fields in _KEYCODE_REPLY_FIELDS.
+
+    fields replaces the opcode's entry.
+    """
+    matches_reply = response_matcher(command[0x01])
+    if fields is None:
+        fields = _KEYCODE_REPLY_FIELDS[command[0x01]]
+    value: Callable[[bytes | bytearray], object] = (
+        _keycode_digits if command[0x01] == Commands.KEYCODE_SET else bytes
+    )
+
+    def matches(data: bytes) -> bool:
+        return matches_reply(data) and all(
+            value(data[field]) == value(command[field]) for field in fields
+        )
+
+    return matches
+
+
+async def _send_keycode(
+    leased: LeasedLock, command: bytearray, fields: tuple[slice, ...] | None = None
+) -> bytes:
+    """Send a keycode command and return the reply its matcher takes.
+
+    Raises KeycodeError when a reply that holds a result reports a failure.
+    """
+    opcode = Commands(command[0x01])
+    try:
+        reply, _ = await leased.exchange(
+            bytes(command), reply=_keycode_reply_matcher(command, fields)
+        )
+    except TimeoutError as err:
+        raise TimeoutError(f"no matching {opcode.name} reply") from err
+    if (
+        opcode in _KEYCODE_RESULT_OPCODES
+        and (result := reply[_RESULT_BYTE]) != OperationError.COMM_SUCCESS
+    ):
+        raise KeycodeError(opcode, _OPERATION_ERRORS.get(result, result))
+    return reply
+
+
+async def _send_in_lease(
+    push_lock: PushLock,
+    name: str,
+    commands: Sequence[bytearray],
+    fields: tuple[slice, ...] | None = None,
+) -> None:
+    """Send commands in order in one lease named name."""
+
+    async def operation(leased: LeasedLock) -> None:
+        for command in commands:
+            await _send_keycode(leased, command, fields)
+
+    await push_lock.lease_lock(name, operation)
+
+
+async def get_keycode(push_lock: PushLock, slot: int) -> str | None:
+    """Read the PIN in a keypad slot; None if the slot is empty."""
+    _require_lease(push_lock, "get_keycode")
+    _validate_keycode_slot(slot)
+    command = _command(Commands.KEYCODE_GET)
+    command[0x04:0x06] = slot.to_bytes(2, "little")
+
+    async def operation(leased: LeasedLock) -> str | None:
+        reply = await _send_keycode(leased, command)
+        return _decode_keycode_pin(reply[0x06:0x0D])
+
+    return await push_lock.lease_lock("get_keycode", operation)
+
+
+async def clear_keycode(push_lock: PushLock, slot: int, pin: str | None = None) -> None:
+    """Clear a keypad slot; the key is pin, or seven 0xFF when pin is None."""
+    _require_lease(push_lock, "clear_keycode")
+    _validate_keycode_slot(slot)
+    key = b"\xff" * _KEYCODE_PIN_BYTES if pin is None else _encode_keycode_pin(pin)
+    command = _keycode_slot_command(Commands.KEYCODE_CLEAR, key, slot)
+    await _send_in_lease(push_lock, "clear_keycode", [command])
+
+
+async def set_keycode(push_lock: PushLock, slot: int, pin: str) -> None:
+    """Program a PIN into a keypad slot with an always-valid schedule.
+
+    Sends KeyCode_Set, KeyCode_Access and KeyCode_Commit; the slot is not cleared first.
+    """
+    _require_lease(push_lock, "set_keycode")
+    _validate_keycode_slot(slot)
+    encoded = _encode_keycode_pin(pin)
+    set_command = _command(Commands.KEYCODE_SET)
+    set_command[0x04:0x0B] = encoded
+    set_command[0x0C] = KEYCODE_CREDENTIAL_PIN
+    access = _keycode_access_command(KEYCODE_CREDENTIAL_PIN)
+    commit = _keycode_slot_command(Commands.KEYCODE_COMMIT, encoded, slot)
+    await _send_in_lease(push_lock, "set_keycode", [set_command, access, commit])
+
+
+async def set_keycode_schedule(
+    push_lock: PushLock, slot: int, credential_type: int = KEYCODE_CREDENTIAL_ALL
+) -> None:
+    """Send an always-valid KeyCode_Access naming the credential type and the slot.
+
+    The reply holds no result byte, so the call raises no KeycodeError.
+    """
+    _require_lease(push_lock, "set_keycode_schedule")
+    _validate_keycode_slot(slot)
+    _validate_credential_type(credential_type)
+    command = _keycode_access_command(credential_type)
+    command[0x0E:0x10] = slot.to_bytes(2, "little")
+    await _send_in_lease(
+        push_lock, "set_keycode_schedule", [command], _KEYCODE_SCHEDULE_REPLY_FIELDS
+    )
