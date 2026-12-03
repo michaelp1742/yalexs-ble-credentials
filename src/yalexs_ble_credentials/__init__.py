@@ -19,11 +19,11 @@ from yalexs_ble import (
     NotRunningError,
     OperationError,
     PushLock,
+    ResponseError,
     ResultUnknownError,
     YaleXSBLEError,
     response_matcher,
 )
-from yalexs_ble.session import ResponseError
 
 _LOGGER = logging.getLogger(__name__)
 
