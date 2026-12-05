@@ -258,18 +258,29 @@ async def test_a_push_lock_whose_options_lack_the_lease_key_is_refused(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("call", "args"), _CALLS)
-@pytest.mark.parametrize("slot", [-1, 0x10000])
-async def test_a_slot_out_of_range_is_refused_before_connecting(
-    call: Call, args: tuple[Any, ...], slot: int, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    ("slot", "error", "message"),
+    [
+        (-1, ValueError, "Keycode slot out of range (0 to 0xFFFF): -1"),
+        (0x10000, ValueError, "Keycode slot out of range (0 to 0xFFFF): 65536"),
+        (True, TypeError, "Keycode slot must be an int, got bool"),
+        (5.0, TypeError, "Keycode slot must be an int, got float"),
+    ],
+)
+async def test_a_slot_that_does_not_fit_is_refused_before_connecting(
+    call: Call,
+    args: tuple[Any, ...],
+    slot: object,
+    error: type[Exception],
+    message: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     with caplog.at_level(logging.DEBUG), _lock_answering() as (push_lock, _, client):
-        with pytest.raises(
-            ValueError,
-            match=rf"^Keycode slot out of range \(0 to 0xFFFF\): {slot}$",
-        ):
+        with pytest.raises(error) as raised:
             await call(push_lock, slot, *args[1:])
 
         _assert_nothing_sent(push_lock, client)
+    assert str(raised.value) == message
     assert not caplog.records
 
 
@@ -290,22 +301,37 @@ async def test_a_pin_that_is_not_1_to_14_digits_is_refused_before_connecting(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("call", "args"), _CREDENTIAL_TYPE_CALLS)
-@pytest.mark.parametrize("credential_type", [-1, 0x100])
-async def test_a_credential_type_out_of_range_is_refused_before_connecting(
+@pytest.mark.parametrize(
+    ("credential_type", "error", "message"),
+    [
+        (
+            -1,
+            ValueError,
+            "Credential type is not an unsigned one-byte value (0 to 0xFF): -1",
+        ),
+        (
+            0x100,
+            ValueError,
+            "Credential type is not an unsigned one-byte value (0 to 0xFF): 256",
+        ),
+        (True, TypeError, "Credential type must be an int, got bool"),
+        (5.0, TypeError, "Credential type must be an int, got float"),
+    ],
+)
+async def test_a_credential_type_that_does_not_fit_is_refused_before_connecting(
     call: Call,
     args: tuple[Any, ...],
-    credential_type: int,
+    credential_type: object,
+    error: type[Exception],
+    message: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     with caplog.at_level(logging.DEBUG), _lock_answering() as (push_lock, _, client):
-        with pytest.raises(
-            ValueError,
-            match=r"^Credential type is not an unsigned one-byte value \(0 to 0xFF\): "
-            f"{credential_type}$",
-        ):
+        with pytest.raises(error) as raised:
             await call(push_lock, *args, credential_type=credential_type)
 
         _assert_nothing_sent(push_lock, client)
+    assert str(raised.value) == message
     assert not caplog.records
 
 

@@ -45,7 +45,7 @@ __all__ = [
 _KEYCODE_ACCESS_ALWAYS = 0x80
 KEYCODE_CREDENTIAL_PIN = 0x00
 KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN = 0x05
-# The value of LockCred.ALL, the credential type set_keycode_schedule sends by default.
+# Every credential type, and the type set_keycode_schedule sends by default.
 KEYCODE_CREDENTIAL_ALL = 0xFF
 _KEYCODE_MAX_SLOT = 0xFFFF
 _KEYCODE_PIN_BYTES = 7
@@ -88,8 +88,18 @@ class KeycodeError(YaleXSBLEError):
         super().__init__(f"{command.name} failed: {name} (0x{error:02X})")
 
 
+def _validate_int(value: int, name: str) -> None:
+    """Raise TypeError for a bool or a value that is not an int."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+
+
 def _validate_keycode_slot(slot: int) -> None:
-    """Raise ValueError for a slot that does not fit in two bytes (0 to 0xFFFF)."""
+    """Raise ValueError for a slot that does not fit in two bytes (0 to 0xFFFF).
+
+    A bool or a value that is not an int raises TypeError.
+    """
+    _validate_int(slot, "Keycode slot")
     if not 0 <= slot <= _KEYCODE_MAX_SLOT:
         raise ValueError(
             f"Keycode slot out of range (0 to 0x{_KEYCODE_MAX_SLOT:X}): {slot}"
@@ -97,7 +107,11 @@ def _validate_keycode_slot(slot: int) -> None:
 
 
 def _validate_credential_type(credential_type: int) -> None:
-    """Raise ValueError for a credential type that does not fit one unsigned byte."""
+    """Raise ValueError for a credential type that does not fit one unsigned byte.
+
+    A bool or a value that is not an int raises TypeError.
+    """
+    _validate_int(credential_type, "Credential type")
     if not 0 <= credential_type <= 0xFF:
         raise ValueError(
             "Credential type is not an unsigned one-byte value (0 to 0xFF): "
@@ -106,9 +120,8 @@ def _validate_credential_type(credential_type: int) -> None:
 
 
 def _validate_uint(value: int, max_value: int, name: str) -> None:
-    """Raise TypeError for a bool or a non-int; ValueError outside 0 to max_value."""
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+    """Raise TypeError as _validate_int does, and ValueError outside 0 to max_value."""
+    _validate_int(value, name)
     if not 0 <= value <= max_value:
         raise ValueError(f"{name} out of range (0-{max_value}): {value}")
 
