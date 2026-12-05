@@ -231,12 +231,24 @@ async def _send_keycode(
     Raises KeycodeError when a reply that holds a result reports a failure.
     """
     opcode = Commands(command[0x01])
+    matches = _keycode_reply_matcher(command, fields)
+    has_opcode = response_matcher(command[0x01])
+    other_fields = False
+
+    def matcher(data: bytes) -> bool:
+        nonlocal other_fields
+        if matches(data):
+            return True
+        if has_opcode(data):
+            other_fields = True
+        return False
+
     try:
-        reply, _ = await leased.exchange(
-            bytes(command), reply=_keycode_reply_matcher(command, fields)
-        )
+        reply, _ = await leased.exchange(bytes(command), reply=matcher)
     except TimeoutError as err:
-        raise TimeoutError(f"no matching {opcode.name} reply") from err
+        if other_fields:
+            raise TimeoutError(f"no matching {opcode.name} reply") from err
+        raise TimeoutError(f"no {opcode.name} reply") from err
     if (
         opcode in _KEYCODE_RESULT_OPCODES
         and (result := reply[_RESULT_BYTE]) != OperationError.COMM_SUCCESS

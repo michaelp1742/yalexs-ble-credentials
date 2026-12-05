@@ -887,7 +887,11 @@ async def test_an_acknowledgment_or_a_reply_to_another_opcode_is_refused(
 ) -> None:
     other = Commands.KEYCODE_SET if step == "Clear" else Commands.KEYCODE_CLEAR
     answer = _answer(offset=offset, data=bytes([0xAA if offset == 0x00 else other]))
-    with pytest.raises(TimeoutError, match=rf"no matching {_STEPS[step][4]} reply$"):
+    call, _args, _index, _count, opcode = _STEPS[step]
+    with pytest.raises(
+        TimeoutError,
+        match=rf"^Test Lock: lock did not answer {call.__name__}: no {opcode} reply$",
+    ):
         await _run_step(step, answer)
 
 
@@ -975,9 +979,7 @@ async def test_a_reply_with_other_fields_leaves_the_wait_for_the_next_frame(
 async def test_an_unanswered_frame_raises_timeout_and_keeps_the_link(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    message = (
-        "Test Lock: lock did not answer set_keycode: no matching KEYCODE_SET reply"
-    )
+    message = "Test Lock: lock did not answer set_keycode: no KEYCODE_SET reply"
     with (
         caplog.at_level(logging.DEBUG),
         _lock_answering(_unanswered) as (push_lock, _session, client),
@@ -1004,13 +1006,28 @@ async def test_a_write_that_hangs_ends_the_link() -> None:
         client.write_gatt_char.side_effect = never_returns
         with pytest.raises(
             TimeoutError,
-            match=r"did not answer get_keycode: no matching KEYCODE_GET reply$",
+            match=r"did not answer get_keycode: no KEYCODE_GET reply$",
         ):
             await get_keycode(push_lock, 200)
         await asyncio.sleep(0)
 
     assert len(_written(client)) == 1
     client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_later_wait_with_no_reply_does_not_say_matching() -> None:
+    answers = [
+        _frames(_frame("bb390000c900000000000000000000000000"), GET_200_PIN),
+        _unanswered,
+    ]
+    with _lock_answering(*answers) as (push_lock, _session, _client):
+        assert await get_keycode(push_lock, 200) == "135790"
+        with pytest.raises(
+            TimeoutError,
+            match=r"^Test Lock: lock did not answer get_keycode: no KEYCODE_GET reply$",
+        ):
+            await get_keycode(push_lock, 200)
 
 
 # A Clear reply for slot 7 with KEYCODE_EXISTING_KEY.
