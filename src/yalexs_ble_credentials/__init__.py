@@ -105,6 +105,24 @@ def _validate_credential_type(credential_type: int) -> None:
         )
 
 
+def _validate_uint(value: int, max_value: int, name: str) -> None:
+    """Raise TypeError for a bool or a non-int; ValueError outside 0 to max_value."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+    if not 0 <= value <= max_value:
+        raise ValueError(f"{name} out of range (0-{max_value}): {value}")
+
+
+def _validate_keycode_access(access_type: int, start_time: int, end_time: int) -> None:
+    """Check only that each schedule value fits its field.
+
+    What a value means is between the consumer and its lock.
+    """
+    _validate_uint(access_type, 0xFF, "access_type")
+    _validate_uint(start_time, 0xFFFFFFFF, "start_time")
+    _validate_uint(end_time, 0xFFFFFFFF, "end_time")
+
+
 def _encode_keycode_pin(pin: str) -> bytes:
     """Pack a keypad PIN as BCD, first digit in the high nibble, padded with 0xF."""
     if not re.fullmatch(f"[0-9]{{1,{_KEYCODE_MAX_DIGITS}}}", pin):
@@ -158,10 +176,14 @@ def _keycode_slot_command(
     return command
 
 
-def _keycode_access_command(credential_type: int) -> bytearray:
-    """Build an always-valid KEYCODE_ACCESS frame for credential_type."""
+def _keycode_access_command(
+    credential_type: int, access_type: int, start_time: int, end_time: int
+) -> bytearray:
+    """Build a KEYCODE_ACCESS frame: the schedule and the credential type."""
     command = _command(Commands.KEYCODE_ACCESS)
-    command[0x0C] = _KEYCODE_ACCESS_ALWAYS
+    command[0x04:0x08] = start_time.to_bytes(4, "little")
+    command[0x08:0x0C] = end_time.to_bytes(4, "little")
+    command[0x0C] = access_type
     command[0x0D] = credential_type
     return command
 
@@ -305,8 +327,11 @@ async def set_keycode(
     pin: str,
     *,
     credential_type: int = KEYCODE_CREDENTIAL_PIN,
+    access_type: int = _KEYCODE_ACCESS_ALWAYS,
+    start_time: int = 0,
+    end_time: int = 0,
 ) -> None:
-    """Program a PIN into a keypad slot with an always-valid schedule.
+    """Program a PIN into a keypad slot.
 
     Sends KeyCode_Set, KeyCode_Access and KeyCode_Commit; the slot is not cleared first.
     credential_type goes into all three frames.
@@ -315,10 +340,11 @@ async def set_keycode(
     _validate_keycode_slot(slot)
     encoded = _encode_keycode_pin(pin)
     _validate_credential_type(credential_type)
+    _validate_keycode_access(access_type, start_time, end_time)
     set_command = _command(Commands.KEYCODE_SET)
     set_command[0x04:0x0B] = encoded
     set_command[0x0C] = credential_type
-    access = _keycode_access_command(credential_type)
+    access = _keycode_access_command(credential_type, access_type, start_time, end_time)
     commit = _keycode_slot_command(
         Commands.KEYCODE_COMMIT, encoded, slot, credential_type
     )
@@ -326,16 +352,25 @@ async def set_keycode(
 
 
 async def set_keycode_schedule(
-    push_lock: PushLock, slot: int, credential_type: int = KEYCODE_CREDENTIAL_ALL
+    push_lock: PushLock,
+    slot: int,
+    credential_type: int = KEYCODE_CREDENTIAL_ALL,
+    *,
+    access_type: int = _KEYCODE_ACCESS_ALWAYS,
+    start_time: int = 0,
+    end_time: int = 0,
 ) -> None:
-    """Send an always-valid KeyCode_Access naming the credential type and the slot.
+    """Send a KeyCode_Access with the schedule, the credential type and the slot.
 
-    The reply holds no result byte, so the call raises no KeycodeError.
+    The reply holds no result byte, so the call does not raise a KeycodeError.
     """
     _require_lease(push_lock, "set_keycode_schedule")
     _validate_keycode_slot(slot)
     _validate_credential_type(credential_type)
-    command = _keycode_access_command(credential_type)
+    _validate_keycode_access(access_type, start_time, end_time)
+    command = _keycode_access_command(
+        credential_type, access_type, start_time, end_time
+    )
     command[0x0E:0x10] = slot.to_bytes(2, "little")
     await _send_in_lease(
         push_lock, "set_keycode_schedule", [command], _KEYCODE_SCHEDULE_REPLY_FIELDS

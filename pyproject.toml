@@ -70,6 +70,7 @@ target-version = "py311"
 ignore = [
     "TRY003", # each error's message is built where it is raised
     "PLR2004", # frame offsets and byte values
+    "PLR0913", # the keycode frames' fields are the calls' arguments
 ]
 select = [
     "ASYNC", # async rules
@@ -108,4 +109,5 @@ select = [
     "S101", # pytest's assert
     "SLF001", # the fake link sets the PushLock's private state
     "PT011", # the PIN test compares the ValueError's message after the raise
+    "PLR0917", # a parametrized check test takes each case's values as arguments
 ]

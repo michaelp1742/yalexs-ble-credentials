@@ -56,6 +56,12 @@ _CREDENTIAL_TYPE_CALLS = [
     pytest.param(set_keycode_schedule, (1,), id="set_keycode_schedule"),
 ]
 
+# The calls that take a schedule, with their arguments before it.
+_SCHEDULE_CALLS = [
+    pytest.param(set_keycode, (1, "1234"), id="set_keycode"),
+    pytest.param(set_keycode_schedule, (1,), id="set_keycode_schedule"),
+]
+
 
 def _frame(hex_str: str) -> bytes:
     """Build a frame from hex with a valid simple checksum in byte 3."""
@@ -303,6 +309,53 @@ async def test_a_credential_type_out_of_range_is_refused_before_connecting(
     assert not caplog.records
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("call", "args"), _SCHEDULE_CALLS)
+@pytest.mark.parametrize(
+    ("name", "value", "error", "message"),
+    [
+        ("access_type", -1, ValueError, "access_type out of range (0-255): -1"),
+        ("access_type", 0x100, ValueError, "access_type out of range (0-255): 256"),
+        ("access_type", True, TypeError, "access_type must be an int, got bool"),
+        ("access_type", 129.0, TypeError, "access_type must be an int, got float"),
+        ("start_time", -1, ValueError, "start_time out of range (0-4294967295): -1"),
+        (
+            "start_time",
+            0x100000000,
+            ValueError,
+            "start_time out of range (0-4294967295): 4294967296",
+        ),
+        ("start_time", True, TypeError, "start_time must be an int, got bool"),
+        ("start_time", "0", TypeError, "start_time must be an int, got str"),
+        ("end_time", -1, ValueError, "end_time out of range (0-4294967295): -1"),
+        (
+            "end_time",
+            0x100000000,
+            ValueError,
+            "end_time out of range (0-4294967295): 4294967296",
+        ),
+        ("end_time", False, TypeError, "end_time must be an int, got bool"),
+        ("end_time", 1.5, TypeError, "end_time must be an int, got float"),
+    ],
+)
+async def test_a_schedule_value_that_does_not_fit_is_refused_before_connecting(
+    call: Call,
+    args: tuple[Any, ...],
+    name: str,
+    value: object,
+    error: type[Exception],
+    message: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.DEBUG), _lock_answering() as (push_lock, _, client):
+        with pytest.raises(error) as raised:
+            await call(push_lock, *args, **{name: value})
+
+        _assert_nothing_sent(push_lock, client)
+    assert str(raised.value) == message
+    assert not caplog.records
+
+
 # ---------------------------------------------------------------------------
 # The frames
 # ---------------------------------------------------------------------------
@@ -435,6 +488,72 @@ _SET_ACCESS = "ee2b0000 0000000000000000 80 00 0000 0200"
             id="set-type-0xff",
         ),
         pytest.param(
+            partial(
+                set_keycode,
+                access_type=0x81,
+                start_time=1700000000,
+                end_time=1700086400,
+            ),
+            (200, "135790"),
+            [
+                "ee270000 135790ffffffff 00 00 000000 0200",
+                "ee2b0000 00f15365 80425565 81 00 0000 0200",
+                "ee2c0000 135790ffffffff c8 00 00 0000 0200",
+            ],
+            id="set-temporary",
+        ),
+        pytest.param(
+            partial(
+                set_keycode,
+                credential_type=0x05,
+                access_type=0x81,
+                start_time=1700000000,
+                end_time=1700086400,
+            ),
+            (200, "135790"),
+            [
+                "ee270000 135790ffffffff 00 05 000000 0200",
+                "ee2b0000 00f15365 80425565 81 05 0000 0200",
+                "ee2c0000 135790ffffffff c8 05 00 0000 0200",
+            ],
+            id="set-type-0x05-temporary",
+        ),
+        pytest.param(
+            partial(set_keycode, access_type=0x3E, start_time=28800, end_time=61200),
+            (200, "135790"),
+            [
+                "ee270000 135790ffffffff 00 00 000000 0200",
+                "ee2b0000 80700000 10ef0000 3e 00 0000 0200",
+                "ee2c0000 135790ffffffff c8 00 00 0000 0200",
+            ],
+            id="set-recurring",
+        ),
+        pytest.param(
+            partial(
+                set_keycode,
+                access_type=0xFF,
+                start_time=0xFFFFFFFF,
+                end_time=0xFFFFFFFF,
+            ),
+            (200, "135790"),
+            [
+                "ee270000 135790ffffffff 00 00 000000 0200",
+                "ee2b0000 ffffffff ffffffff ff 00 0000 0200",
+                "ee2c0000 135790ffffffff c8 00 00 0000 0200",
+            ],
+            id="set-schedule-top",
+        ),
+        pytest.param(
+            partial(set_keycode, access_type=0x82, start_time=10, end_time=0),
+            (200, "135790"),
+            [
+                "ee270000 135790ffffffff 00 00 000000 0200",
+                "ee2b0000 0a000000 00000000 82 00 0000 0200",
+                "ee2c0000 135790ffffffff c8 00 00 0000 0200",
+            ],
+            id="set-end-below-start",
+        ),
+        pytest.param(
             set_keycode_schedule,
             (12,),
             ["ee2b0000 0000000000000000 80 ff 0c00 0200"],
@@ -463,6 +582,42 @@ _SET_ACCESS = "ee2b0000 0000000000000000 80 00 0000 0200"
             (0x8001,),
             ["ee2b0000 0000000000000000 80 ff 0180 0200"],
             id="schedule-0x8001",
+        ),
+        pytest.param(
+            partial(
+                set_keycode_schedule,
+                access_type=0x81,
+                start_time=1700000000,
+                end_time=1700086400,
+            ),
+            (12,),
+            ["ee2b0000 00f15365 80425565 81 ff 0c00 0200"],
+            id="schedule-temporary",
+        ),
+        pytest.param(
+            partial(
+                set_keycode_schedule, access_type=0x3E, start_time=28800, end_time=61200
+            ),
+            (12, 0x05),
+            ["ee2b0000 80700000 10ef0000 3e 05 0c00 0200"],
+            id="schedule-recurring-type-0x05",
+        ),
+        pytest.param(
+            partial(
+                set_keycode_schedule,
+                access_type=0xFF,
+                start_time=0xFFFFFFFF,
+                end_time=0xFFFFFFFF,
+            ),
+            (0xFFFF, 0xFF),
+            ["ee2b0000 ffffffff ffffffff ff ff ffff 0200"],
+            id="schedule-top",
+        ),
+        pytest.param(
+            partial(set_keycode_schedule, access_type=0x00),
+            (12,),
+            ["ee2b0000 00000000 00000000 00 ff 0c00 0200"],
+            id="schedule-access-type-0",
         ),
     ],
 )
@@ -644,6 +799,9 @@ async def _run_step(step: str, answer: Answer) -> None:
         ("Set", 0x06),
         ("Set-14-digits", 0x0A),
         ("Access", 0x04),
+        ("Access", 0x07),
+        ("Access", 0x08),
+        ("Access", 0x0B),
         ("Access", 0x0C),
         ("Commit", 0x0B),
         ("Commit", 0x0C),
@@ -651,6 +809,9 @@ async def _run_step(step: str, answer: Answer) -> None:
         ("Get", 0x04),
         ("Get", 0x05),
         ("Schedule", 0x04),
+        ("Schedule", 0x07),
+        ("Schedule", 0x08),
+        ("Schedule", 0x0B),
         ("Schedule", 0x0C),
         ("Schedule", 0x0E),
         ("Schedule", 0x0F),
