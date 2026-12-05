@@ -49,6 +49,13 @@ _CALLS = [
     pytest.param(set_keycode_schedule, (1,), id="set_keycode_schedule"),
 ]
 
+# The calls that take a credential type, with their arguments before it.
+_CREDENTIAL_TYPE_CALLS = [
+    pytest.param(set_keycode, (1, "1234"), id="set_keycode"),
+    pytest.param(clear_keycode, (1,), id="clear_keycode"),
+    pytest.param(set_keycode_schedule, (1,), id="set_keycode_schedule"),
+]
+
 
 def _frame(hex_str: str) -> bytes:
     """Build a frame from hex with a valid simple checksum in byte 3."""
@@ -276,9 +283,13 @@ async def test_a_pin_that_is_not_1_to_14_digits_is_refused_before_connecting(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("call", "args"), _CREDENTIAL_TYPE_CALLS)
 @pytest.mark.parametrize("credential_type", [-1, 0x100])
 async def test_a_credential_type_out_of_range_is_refused_before_connecting(
-    credential_type: int, caplog: pytest.LogCaptureFixture
+    call: Call,
+    args: tuple[Any, ...],
+    credential_type: int,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     with caplog.at_level(logging.DEBUG), _lock_answering() as (push_lock, _, client):
         with pytest.raises(
@@ -286,7 +297,7 @@ async def test_a_credential_type_out_of_range_is_refused_before_connecting(
             match=r"^Credential type is not an unsigned one-byte value \(0 to 0xFF\): "
             f"{credential_type}$",
         ):
-            await set_keycode_schedule(push_lock, 1, credential_type)
+            await call(push_lock, *args, credential_type=credential_type)
 
         _assert_nothing_sent(push_lock, client)
     assert not caplog.records
@@ -342,6 +353,18 @@ _SET_ACCESS = "ee2b0000 0000000000000000 80 00 0000 0200"
             id="clear-0x8001",
         ),
         pytest.param(
+            partial(clear_keycode, credential_type=0x05),
+            (0x01C8, "135790"),
+            ["ee280000 135790ffffffff c8 05 01 0000 0200"],
+            id="clear-type-0x05",
+        ),
+        pytest.param(
+            partial(clear_keycode, credential_type=0xFF),
+            (0x01C8,),
+            ["ee280000 ffffffffffffff c8 ff 01 0000 0200"],
+            id="clear-type-0xff",
+        ),
+        pytest.param(
             set_keycode,
             (200, "135790"),
             [
@@ -390,6 +413,26 @@ _SET_ACCESS = "ee2b0000 0000000000000000 80 00 0000 0200"
                 "ee2c0000 1234ffffffffff 01 00 80 0000 0200",
             ],
             id="set-0x8001",
+        ),
+        pytest.param(
+            partial(set_keycode, credential_type=0x05),
+            (200, "135790"),
+            [
+                "ee270000 135790ffffffff 00 05 000000 0200",
+                "ee2b0000 0000000000000000 80 05 0000 0200",
+                "ee2c0000 135790ffffffff c8 05 00 0000 0200",
+            ],
+            id="set-type-0x05",
+        ),
+        pytest.param(
+            partial(set_keycode, credential_type=0xFF),
+            (200, "135790"),
+            [
+                "ee270000 135790ffffffff 00 ff 000000 0200",
+                "ee2b0000 0000000000000000 80 ff 0000 0200",
+                "ee2c0000 135790ffffffff c8 ff 00 0000 0200",
+            ],
+            id="set-type-0xff",
         ),
         pytest.param(
             set_keycode_schedule,

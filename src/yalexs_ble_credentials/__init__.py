@@ -33,6 +33,7 @@ __version__ = "0.1.0"
 
 __all__ = [
     "KEYCODE_CREDENTIAL_ALL",
+    "KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN",
     "KEYCODE_CREDENTIAL_PIN",
     "KeycodeError",
     "clear_keycode",
@@ -43,6 +44,7 @@ __all__ = [
 
 _KEYCODE_ACCESS_ALWAYS = 0x80
 KEYCODE_CREDENTIAL_PIN = 0x00
+KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN = 0x05
 # The value of LockCred.ALL, the credential type set_keycode_schedule sends by default.
 KEYCODE_CREDENTIAL_ALL = 0xFF
 _KEYCODE_MAX_SLOT = 0xFFFF
@@ -144,12 +146,14 @@ def _command(opcode: Commands) -> bytearray:
     return command
 
 
-def _keycode_slot_command(opcode: Commands, key: bytes, slot: int) -> bytearray:
+def _keycode_slot_command(
+    opcode: Commands, key: bytes, slot: int, credential_type: int
+) -> bytearray:
     """Build the CLEAR or COMMIT frame: key, slot and credential type."""
     command = _command(opcode)
     command[0x04:0x0B] = key
     command[0x0B] = slot & 0xFF
-    command[0x0C] = KEYCODE_CREDENTIAL_PIN
+    command[0x0C] = credential_type
     command[0x0D] = slot >> 8
     return command
 
@@ -279,28 +283,45 @@ async def get_keycode(push_lock: PushLock, slot: int) -> str | None:
     return await _lease_with_reruns(push_lock, "get_keycode", operation)
 
 
-async def clear_keycode(push_lock: PushLock, slot: int, pin: str | None = None) -> None:
+async def clear_keycode(
+    push_lock: PushLock,
+    slot: int,
+    pin: str | None = None,
+    *,
+    credential_type: int = KEYCODE_CREDENTIAL_PIN,
+) -> None:
     """Clear a keypad slot; the key is pin, or seven 0xFF when pin is None."""
     _require_lease(push_lock, "clear_keycode")
     _validate_keycode_slot(slot)
     key = b"\xff" * _KEYCODE_PIN_BYTES if pin is None else _encode_keycode_pin(pin)
-    command = _keycode_slot_command(Commands.KEYCODE_CLEAR, key, slot)
+    _validate_credential_type(credential_type)
+    command = _keycode_slot_command(Commands.KEYCODE_CLEAR, key, slot, credential_type)
     await _send_in_lease(push_lock, "clear_keycode", [command])
 
 
-async def set_keycode(push_lock: PushLock, slot: int, pin: str) -> None:
+async def set_keycode(
+    push_lock: PushLock,
+    slot: int,
+    pin: str,
+    *,
+    credential_type: int = KEYCODE_CREDENTIAL_PIN,
+) -> None:
     """Program a PIN into a keypad slot with an always-valid schedule.
 
     Sends KeyCode_Set, KeyCode_Access and KeyCode_Commit; the slot is not cleared first.
+    credential_type goes into all three frames.
     """
     _require_lease(push_lock, "set_keycode")
     _validate_keycode_slot(slot)
     encoded = _encode_keycode_pin(pin)
+    _validate_credential_type(credential_type)
     set_command = _command(Commands.KEYCODE_SET)
     set_command[0x04:0x0B] = encoded
-    set_command[0x0C] = KEYCODE_CREDENTIAL_PIN
-    access = _keycode_access_command(KEYCODE_CREDENTIAL_PIN)
-    commit = _keycode_slot_command(Commands.KEYCODE_COMMIT, encoded, slot)
+    set_command[0x0C] = credential_type
+    access = _keycode_access_command(credential_type)
+    commit = _keycode_slot_command(
+        Commands.KEYCODE_COMMIT, encoded, slot, credential_type
+    )
     await _send_in_lease(push_lock, "set_keycode", [set_command, access, commit])
 
 
