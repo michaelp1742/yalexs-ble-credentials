@@ -1084,10 +1084,10 @@ lru-dict = ">=1.1.4"
 [package.source]
 type = "git"
 url = "file://None/home/michael/projects/home-assistant/yalexs-ble"
-reference = "8ca5ac1f590f195443476b8739bdca419f61e0d1"
-resolved_reference = "8ca5ac1f590f195443476b8739bdca419f61e0d1"
+reference = "e6a519d1c8cc6c16ca60d8c1ea84dada482a1094"
+resolved_reference = "e6a519d1c8cc6c16ca60d8c1ea84dada482a1094"
 
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<3.16"
-content-hash = "a7a80d15868cd176ed13df4a5c696158211a2fa388d61fd99489433442c9303c"
+content-hash = "d0e302a1890ca81d72f8bafb0b49f4d4729790e91bed6fad7800e273cdbcd22f"
