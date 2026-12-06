@@ -49,17 +49,10 @@ _CALLS = [
     pytest.param(set_keycode_schedule, (1,), id="set_keycode_schedule"),
 ]
 
-# The calls that take a credential type, with their arguments before it.
-_CREDENTIAL_TYPE_CALLS = [
-    pytest.param(set_keycode, (1, "1234"), id="set_keycode"),
-    pytest.param(clear_keycode, (1,), id="clear_keycode"),
-    pytest.param(set_keycode_schedule, (1,), id="set_keycode_schedule"),
-]
-
-# The calls that take a schedule, with their arguments before it.
+# The calls that take a credential type, and of those the calls that take a schedule.
+_CREDENTIAL_TYPE_CALLS = [param for param in _CALLS if param.id != "get_keycode"]
 _SCHEDULE_CALLS = [
-    pytest.param(set_keycode, (1, "1234"), id="set_keycode"),
-    pytest.param(set_keycode_schedule, (1,), id="set_keycode_schedule"),
+    param for param in _CREDENTIAL_TYPE_CALLS if param.id != "clear_keycode"
 ]
 
 
