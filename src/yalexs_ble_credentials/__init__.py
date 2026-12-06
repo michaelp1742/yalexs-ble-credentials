@@ -6,13 +6,13 @@ import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable, Sequence
+from enum import IntEnum
 from itertools import takewhile
 from typing import TypeVar
 
 from bleak.exc import BleakDBusError
 from bleak_retry_connector import BLEAK_RETRY_EXCEPTIONS
 from yalexs_ble import (
-    Commands,
     DisconnectedError,
     LeasedLock,
     Magic,
@@ -35,7 +35,9 @@ __all__ = [
     "KEYCODE_CREDENTIAL_ALL",
     "KEYCODE_CREDENTIAL_INSIDE_DOOR_PIN",
     "KEYCODE_CREDENTIAL_PIN",
+    "KeycodeCommand",
     "KeycodeError",
+    "clear_all_keycodes",
     "clear_keycode",
     "get_keycode",
     "set_keycode",
@@ -53,17 +55,38 @@ _KEYCODE_MAX_DIGITS = _KEYCODE_PIN_BYTES * 2
 # The offset of the byte that holds a keycode reply's result.
 _RESULT_BYTE = 0x0F
 
+
+class KeycodeCommand(IntEnum):
+    """The opcodes of the keycode commands this package sends, at byte 1 of a frame.
+
+    Each member equals the yalexs-ble Commands member of its name, where one exists.
+    """
+
+    KEYCODE_SET = 0x27
+    KEYCODE_CLEAR = 0x28
+    KEYCODE_CLEAR_ALL = 0x29
+    KEYCODE_ACCESS = 0x2B
+    KEYCODE_COMMIT = 0x2C
+    KEYCODE_GET = 0x39
+
+
 # The fields of a keycode reply that must equal the command's, by opcode.
 _KEYCODE_REPLY_FIELDS: dict[int, tuple[slice, ...]] = {
-    Commands.KEYCODE_SET: (slice(0x04, 0x0B),),
-    Commands.KEYCODE_ACCESS: (slice(0x04, 0x0D),),
-    Commands.KEYCODE_COMMIT: (slice(0x0B, 0x0E),),
-    Commands.KEYCODE_GET: (slice(0x04, 0x06),),
-    Commands.KEYCODE_CLEAR: (),
+    KeycodeCommand.KEYCODE_SET: (slice(0x04, 0x0B),),
+    KeycodeCommand.KEYCODE_ACCESS: (slice(0x04, 0x0D),),
+    KeycodeCommand.KEYCODE_COMMIT: (slice(0x0B, 0x0E),),
+    KeycodeCommand.KEYCODE_GET: (slice(0x04, 0x06),),
+    KeycodeCommand.KEYCODE_CLEAR: (),
+    KeycodeCommand.KEYCODE_CLEAR_ALL: (),
 }
 # The keycode replies that hold a result at byte 15.
 _KEYCODE_RESULT_OPCODES = frozenset(
-    {Commands.KEYCODE_CLEAR, Commands.KEYCODE_COMMIT, Commands.KEYCODE_GET}
+    {
+        KeycodeCommand.KEYCODE_CLEAR,
+        KeycodeCommand.KEYCODE_CLEAR_ALL,
+        KeycodeCommand.KEYCODE_COMMIT,
+        KeycodeCommand.KEYCODE_GET,
+    }
 )
 # set_keycode_schedule's reply must also return the slot at bytes 14 and 15; neither
 # of the vendor's apps compares the credential type at byte 13.
@@ -81,7 +104,7 @@ _RERUN_BACKOFF_EXCEPTIONS = (BleakDBusError, DisconnectedError)
 class KeycodeError(YaleXSBLEError):
     """The lock reported a non-zero result for a keycode command."""
 
-    def __init__(self, command: Commands, error: OperationError | int) -> None:
+    def __init__(self, command: KeycodeCommand, error: OperationError | int) -> None:
         self.command = command
         self.error = error
         name = error.name if isinstance(error, OperationError) else "unknown error"
@@ -168,7 +191,7 @@ def _require_lease(push_lock: PushLock, name: str) -> None:
         )
 
 
-def _command(opcode: Commands) -> bytearray:
+def _command(opcode: KeycodeCommand) -> bytearray:
     """Return the 18-byte frame of opcode, laid out as Session.build_command does."""
     command = bytearray(18)
     command[0x00] = Magic.COMMAND
@@ -178,7 +201,7 @@ def _command(opcode: Commands) -> bytearray:
 
 
 def _keycode_slot_command(
-    opcode: Commands, key: bytes, slot: int, credential_type: int
+    opcode: KeycodeCommand, key: bytes, slot: int, credential_type: int
 ) -> bytearray:
     """Build the CLEAR or COMMIT frame: key, slot and credential type."""
     command = _command(opcode)
@@ -193,7 +216,7 @@ def _keycode_access_command(
     credential_type: int, access_type: int, start_time: int, end_time: int
 ) -> bytearray:
     """Build a KEYCODE_ACCESS frame: the schedule and the credential type."""
-    command = _command(Commands.KEYCODE_ACCESS)
+    command = _command(KeycodeCommand.KEYCODE_ACCESS)
     command[0x04:0x08] = start_time.to_bytes(4, "little")
     command[0x08:0x0C] = end_time.to_bytes(4, "little")
     command[0x0C] = access_type
@@ -212,7 +235,7 @@ def _keycode_reply_matcher(
     if fields is None:
         fields = _KEYCODE_REPLY_FIELDS[command[0x01]]
     value: Callable[[bytes | bytearray], object] = (
-        _keycode_digits if command[0x01] == Commands.KEYCODE_SET else bytes
+        _keycode_digits if command[0x01] == KeycodeCommand.KEYCODE_SET else bytes
     )
 
     def matches(data: bytes) -> bool:
@@ -230,7 +253,7 @@ async def _send_keycode(
 
     Raises KeycodeError when a reply that holds a result reports a failure.
     """
-    opcode = Commands(command[0x01])
+    opcode = KeycodeCommand(command[0x01])
     matches = _keycode_reply_matcher(command, fields)
     has_opcode = response_matcher(command[0x01])
     other_fields = False
@@ -320,7 +343,7 @@ async def get_keycode(push_lock: PushLock, slot: int) -> str | None:
     """Read the PIN in a keypad slot; None if the slot is empty."""
     _require_lease(push_lock, "get_keycode")
     _validate_keycode_slot(slot)
-    command = _command(Commands.KEYCODE_GET)
+    command = _command(KeycodeCommand.KEYCODE_GET)
     command[0x04:0x06] = slot.to_bytes(2, "little")
 
     async def operation(leased: LeasedLock) -> str | None:
@@ -342,8 +365,17 @@ async def clear_keycode(
     _validate_keycode_slot(slot)
     key = b"\xff" * _KEYCODE_PIN_BYTES if pin is None else _encode_keycode_pin(pin)
     _validate_credential_type(credential_type)
-    command = _keycode_slot_command(Commands.KEYCODE_CLEAR, key, slot, credential_type)
+    command = _keycode_slot_command(
+        KeycodeCommand.KEYCODE_CLEAR, key, slot, credential_type
+    )
     await _send_in_lease(push_lock, "clear_keycode", [command])
+
+
+async def clear_all_keycodes(push_lock: PushLock) -> None:
+    """Clear the lock's keypad PINs with KeyCode_ClearAll."""
+    _require_lease(push_lock, "clear_all_keycodes")
+    command = _command(KeycodeCommand.KEYCODE_CLEAR_ALL)
+    await _send_in_lease(push_lock, "clear_all_keycodes", [command])
 
 
 async def set_keycode(
@@ -366,12 +398,12 @@ async def set_keycode(
     encoded = _encode_keycode_pin(pin)
     _validate_credential_type(credential_type)
     _validate_keycode_access(access_type, start_time, end_time)
-    set_command = _command(Commands.KEYCODE_SET)
+    set_command = _command(KeycodeCommand.KEYCODE_SET)
     set_command[0x04:0x0B] = encoded
     set_command[0x0C] = credential_type
     access = _keycode_access_command(credential_type, access_type, start_time, end_time)
     commit = _keycode_slot_command(
-        Commands.KEYCODE_COMMIT, encoded, slot, credential_type
+        KeycodeCommand.KEYCODE_COMMIT, encoded, slot, credential_type
     )
     await _send_in_lease(push_lock, "set_keycode", [set_command, access, commit])
 

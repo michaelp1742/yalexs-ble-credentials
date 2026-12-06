@@ -8,7 +8,9 @@ This library needs a yalexs-ble whose `PushLock` has `lease_lock()`, which that 
 
 ## Usage
 
-The calls are `get_keycode`, `set_keycode`, `clear_keycode` and `set_keycode_schedule`, and each takes the `PushLock` first. This call programs the PIN 135790 into keypad slot 5, where `push_lock` is a `PushLock` the caller has started:
+The calls are `get_keycode`, `set_keycode`, `clear_keycode`, `clear_all_keycodes` and `set_keycode_schedule`, and each takes the `PushLock` first. `clear_all_keycodes` clears the lock's PINs, those the vendor's apps and cloud loaded as well as the caller's own. Whether it clears every credential slot or only the PINs is not established.
+
+This call programs the PIN 135790 into keypad slot 5, where `push_lock` is a `PushLock` the caller has started:
 
 ```python
 from yalexs_ble_credentials import set_keycode

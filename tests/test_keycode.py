@@ -31,7 +31,9 @@ from yalexs_ble.util import _simple_checksum
 import yalexs_ble_credentials
 from yalexs_ble_credentials import (
     _LOST_LINK_RERUNS,
+    KeycodeCommand,
     KeycodeError,
+    clear_all_keycodes,
     clear_keycode,
     get_keycode,
     set_keycode,
@@ -46,11 +48,14 @@ _CALLS = [
     pytest.param(get_keycode, (1,), id="get_keycode"),
     pytest.param(set_keycode, (1, "1234"), id="set_keycode"),
     pytest.param(clear_keycode, (1,), id="clear_keycode"),
+    pytest.param(clear_all_keycodes, (), id="clear_all_keycodes"),
     pytest.param(set_keycode_schedule, (1,), id="set_keycode_schedule"),
 ]
 
-# The calls that take a credential type, and of those the calls that take a schedule.
-_CREDENTIAL_TYPE_CALLS = [param for param in _CALLS if param.id != "get_keycode"]
+# The calls that take a slot; of those, the calls that take a credential type; and of
+# those, the calls that take a schedule.
+_SLOT_CALLS = [param for param in _CALLS if param.id != "clear_all_keycodes"]
+_CREDENTIAL_TYPE_CALLS = [param for param in _SLOT_CALLS if param.id != "get_keycode"]
 _SCHEDULE_CALLS = [
     param for param in _CREDENTIAL_TYPE_CALLS if param.id != "clear_keycode"
 ]
@@ -223,12 +228,23 @@ def _refused_lines(caplog: pytest.LogCaptureFixture) -> int:
 # The lease key
 # ---------------------------------------------------------------------------
 
+# Each call, then each call that takes a slot given one out of range: the lease key
+# is checked before the slot.
+_LEASE_KEY_CALLS = [
+    *_CALLS,
+    pytest.param(get_keycode, (-1,), id="get_keycode-slot-out-of-range"),
+    pytest.param(set_keycode, (-1, "1234"), id="set_keycode-slot-out-of-range"),
+    pytest.param(clear_keycode, (-1,), id="clear_keycode-slot-out-of-range"),
+    pytest.param(
+        set_keycode_schedule, (-1,), id="set_keycode_schedule-slot-out-of-range"
+    ),
+]
+
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("call", "args"), _CALLS)
-@pytest.mark.parametrize("slot", [1, -1], ids=["slot-in-range", "slot-out-of-range"])
+@pytest.mark.parametrize(("call", "args"), _LEASE_KEY_CALLS)
 async def test_a_push_lock_whose_options_lack_the_lease_key_is_refused(
-    call: Call, args: tuple[Any, ...], slot: int
+    call: Call, args: tuple[Any, ...]
 ) -> None:
     with _lock_answering() as (push_lock, _session, client):
         with (
@@ -239,7 +255,7 @@ async def test_a_push_lock_whose_options_lack_the_lease_key_is_refused(
                 r"PushLock\.supported_options\(\), which this yalexs-ble lacks$",
             ),
         ):
-            await call(push_lock, slot, *args[1:])
+            await call(push_lock, *args)
 
         _assert_nothing_sent(push_lock, client)
 
@@ -250,7 +266,7 @@ async def test_a_push_lock_whose_options_lack_the_lease_key_is_refused(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("call", "args"), _CALLS)
+@pytest.mark.parametrize(("call", "args"), _SLOT_CALLS)
 @pytest.mark.parametrize(
     ("slot", "error", "message"),
     [
@@ -435,6 +451,12 @@ _SET_ACCESS = "ee2b0000 0000000000000000 80 00 0000 0200"
             (0x01C8,),
             ["ee280000 ffffffffffffff c8 ff 01 0000 0200"],
             id="clear-type-0xff",
+        ),
+        pytest.param(
+            clear_all_keycodes,
+            (),
+            ["ee290000 000000000000000000000000 0200"],
+            id="clear-all",
         ),
         pytest.param(
             set_keycode,
@@ -649,6 +671,14 @@ async def test_a_call_writes_its_frames(
     assert _written(client) == [_frame(frame) for frame in frames]
 
 
+# A yalexs-ble with the lease may lack Commands.KEYCODE_CLEAR_ALL.
+@pytest.mark.parametrize(
+    "name", [name for name in KeycodeCommand.__members__ if name != "KEYCODE_CLEAR_ALL"]
+)
+def test_a_keycode_command_equals_the_yalexs_ble_command_of_its_name(name: str) -> None:
+    assert KeycodeCommand[name] == Commands[name]
+
+
 # ---------------------------------------------------------------------------
 # The PIN in a Get reply
 # ---------------------------------------------------------------------------
@@ -705,22 +735,33 @@ async def test_a_malformed_pin_field_raises_with_one_debug_line(
     ("call", "args", "answers", "command"),
     [
         pytest.param(
-            get_keycode, (1,), [_answer(0x01)], Commands.KEYCODE_GET, id="get"
+            get_keycode, (1,), [_answer(0x01)], KeycodeCommand.KEYCODE_GET, id="get"
         ),
         pytest.param(
-            clear_keycode, (1,), [_answer(0x01)], Commands.KEYCODE_CLEAR, id="clear"
+            clear_keycode,
+            (1,),
+            [_answer(0x01)],
+            KeycodeCommand.KEYCODE_CLEAR,
+            id="clear",
+        ),
+        pytest.param(
+            clear_all_keycodes,
+            (),
+            [_answer(0x01)],
+            KeycodeCommand.KEYCODE_CLEAR_ALL,
+            id="clear-all",
         ),
         pytest.param(
             set_keycode,
             (1, "1234"),
             [_answer(), _answer(), _answer(0x01)],
-            Commands.KEYCODE_COMMIT,
+            KeycodeCommand.KEYCODE_COMMIT,
             id="commit",
         ),
     ],
 )
 async def test_result_0x01_raises_keycode_error(
-    call: Call, args: tuple[Any, ...], answers: list[Answer], command: Commands
+    call: Call, args: tuple[Any, ...], answers: list[Answer], command: KeycodeCommand
 ) -> None:
     with (
         _lock_answering(*answers) as (push_lock, _session, _client),
@@ -740,7 +781,7 @@ async def test_clear_keycode_keeps_an_unknown_error_as_an_int() -> None:
     ):
         await clear_keycode(push_lock, 5)
 
-    assert raised.value.command is Commands.KEYCODE_CLEAR
+    assert raised.value.command is KeycodeCommand.KEYCODE_CLEAR
     assert raised.value.error == 0x7F
     assert not isinstance(raised.value.error, OperationError)
 
@@ -797,6 +838,7 @@ _STEPS: dict[str, tuple[Call, tuple[Any, ...], int, int, str]] = {
     "Commit": (set_keycode, (200, "135790"), 2, 3, "KEYCODE_COMMIT"),
     "Get": (get_keycode, (200,), 0, 1, "KEYCODE_GET"),
     "Clear": (clear_keycode, (200, "135790"), 0, 1, "KEYCODE_CLEAR"),
+    "Clear-all": (clear_all_keycodes, (), 0, 1, "KEYCODE_CLEAR_ALL"),
     "Schedule": (set_keycode_schedule, (0x0102,), 0, 1, "KEYCODE_ACCESS"),
 }
 
@@ -863,6 +905,9 @@ async def test_a_reply_differing_in_a_compared_field_is_refused(
         ("Clear", 0x04),
         ("Clear", 0x0B),
         ("Clear", 0x0D),
+        ("Clear-all", 0x04),
+        ("Clear-all", 0x08),
+        ("Clear-all", 0x0E),
         ("Schedule", 0x0D),
     ],
 )
@@ -878,7 +923,9 @@ async def test_a_reply_differing_outside_the_compared_fields_is_taken(
 async def test_an_acknowledgment_or_a_reply_to_another_opcode_is_refused(
     step: str, offset: int
 ) -> None:
-    other = Commands.KEYCODE_SET if step == "Clear" else Commands.KEYCODE_CLEAR
+    other = (
+        KeycodeCommand.KEYCODE_SET if step == "Clear" else KeycodeCommand.KEYCODE_CLEAR
+    )
     answer = _answer(offset=offset, data=bytes([0xAA if offset == 0x00 else other]))
     call, _args, _index, _count, opcode = _STEPS[step]
     with pytest.raises(
@@ -1156,7 +1203,7 @@ async def test_an_error_before_the_operation_was_called_is_raised_at_once(
     [
         pytest.param(lambda: TimeoutError("lock did not answer"), id="TimeoutError"),
         pytest.param(
-            lambda: KeycodeError(Commands.KEYCODE_CLEAR, OperationError(0x06)),
+            lambda: KeycodeError(KeycodeCommand.KEYCODE_CLEAR, OperationError(0x06)),
             id="KeycodeError",
         ),
         pytest.param(lambda: AuthError("wrong key"), id="AuthError"),
