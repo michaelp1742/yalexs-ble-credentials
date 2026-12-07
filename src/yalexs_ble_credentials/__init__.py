@@ -177,9 +177,9 @@ def _decode_keycode_pin(data: bytes) -> str | None:
     return pin or None
 
 
-def _keycode_digits(key: bytes | bytearray) -> str:
-    """Return a keycode key's PIN digits, its nibbles before the first one above 9."""
-    return "".join(takewhile(str.isdigit, key.hex()))
+def _keycode_digits(encoded: bytes | bytearray) -> str:
+    """Return a PIN field's digits, its nibbles before the first one above 9."""
+    return "".join(takewhile(str.isdigit, encoded.hex()))
 
 
 def _require_lease(push_lock: PushLock, name: str) -> None:
@@ -201,11 +201,11 @@ def _command(opcode: KeycodeCommand) -> bytearray:
 
 
 def _keycode_slot_command(
-    opcode: KeycodeCommand, key: bytes, slot: int, credential_type: int
+    opcode: KeycodeCommand, encoded: bytes, slot: int, credential_type: int
 ) -> bytearray:
-    """Build the CLEAR or COMMIT frame: key, slot and credential type."""
+    """Build the CLEAR or COMMIT frame: PIN field, slot and credential type."""
     command = _command(opcode)
-    command[0x04:0x0B] = key
+    command[0x04:0x0B] = encoded
     command[0x0B] = slot & 0xFF
     command[0x0C] = credential_type
     command[0x0D] = slot >> 8
@@ -360,13 +360,13 @@ async def clear_keycode(
     *,
     credential_type: int = KEYCODE_CREDENTIAL_PIN,
 ) -> None:
-    """Clear a keypad slot; the key is pin, or seven 0xFF when pin is None."""
+    """Clear a keypad slot; the PIN field is pin, or seven 0xFF when pin is None."""
     _require_lease(push_lock, "clear_keycode")
     _validate_keycode_slot(slot)
-    key = b"\xff" * _KEYCODE_PIN_BYTES if pin is None else _encode_keycode_pin(pin)
+    encoded = b"\xff" * _KEYCODE_PIN_BYTES if pin is None else _encode_keycode_pin(pin)
     _validate_credential_type(credential_type)
     command = _keycode_slot_command(
-        KeycodeCommand.KEYCODE_CLEAR, key, slot, credential_type
+        KeycodeCommand.KEYCODE_CLEAR, encoded, slot, credential_type
     )
     await _send_in_lease(push_lock, "clear_keycode", [command])
 

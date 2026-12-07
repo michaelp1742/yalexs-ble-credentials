@@ -937,7 +937,7 @@ async def test_an_acknowledgment_or_a_reply_to_another_opcode_is_refused(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("key", "taken"),
+    ("encoded_hex", "taken"),
     [
         pytest.param("135790f0000000", True, id="same-digits-other-padding"),
         pytest.param("135790a5ffffff", True, id="digits-end-at-0xA"),
@@ -948,9 +948,9 @@ async def test_an_acknowledgment_or_a_reply_to_another_opcode_is_refused(
     ],
 )
 async def test_the_set_reply_is_compared_on_the_pin_digits(
-    key: str, taken: bool
+    encoded_hex: str, taken: bool
 ) -> None:
-    answer = _answer(data=bytes.fromhex(key))
+    answer = _answer(data=bytes.fromhex(encoded_hex))
     if taken:
         await _run_step("Set", answer)
     else:
