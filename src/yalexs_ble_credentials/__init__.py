@@ -167,7 +167,7 @@ def _encode_keycode_pin(pin: str) -> bytes:
 
 
 def _decode_keycode_pin(data: bytes) -> str | None:
-    """Unpack a BCD keypad PIN padded with 0xF; None for an empty slot.
+    """Unpack a BCD keypad PIN padded with 0xF; None for a field of padding only.
 
     Raises ValueError for a field that is not digits followed by padding.
     """
@@ -340,7 +340,7 @@ async def _send_in_lease(
 
 
 async def get_keycode(push_lock: PushLock, slot: int) -> str | None:
-    """Read the PIN in a keypad slot; None if the slot is empty."""
+    """Read the PIN in a keypad slot; None for a PIN field of seven 0xFF."""
     _require_lease(push_lock, "get_keycode")
     _validate_keycode_slot(slot)
     command = _command(KeycodeCommand.KEYCODE_GET)
