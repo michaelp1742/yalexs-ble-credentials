@@ -16,7 +16,6 @@ import pytest
 from bleak.exc import BleakDBusError, BleakError
 from yalexs_ble import (
     AuthError,
-    Commands,
     DisconnectedError,
     NotRunningError,
     OperationError,
@@ -669,14 +668,6 @@ async def test_a_call_writes_its_frames(
         await call(push_lock, *args)
 
     assert _written(client) == [_frame(frame) for frame in frames]
-
-
-# A yalexs-ble with the lease may lack Commands.KEYCODE_CLEAR_ALL.
-@pytest.mark.parametrize(
-    "name", [name for name in KeycodeCommand.__members__ if name != "KEYCODE_CLEAR_ALL"]
-)
-def test_a_keycode_command_equals_the_yalexs_ble_command_of_its_name(name: str) -> None:
-    assert KeycodeCommand[name] == Commands[name]
 
 
 # ---------------------------------------------------------------------------

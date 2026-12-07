@@ -57,10 +57,7 @@ _RESULT_BYTE = 0x0F
 
 
 class KeycodeCommand(IntEnum):
-    """The opcodes of the keycode commands this package sends, at byte 1 of a frame.
-
-    Each member equals the yalexs-ble Commands member of its name, where one exists.
-    """
+    """The opcodes of the keycode commands this package sends, at byte 1 of a frame."""
 
     KEYCODE_SET = 0x27
     KEYCODE_CLEAR = 0x28
