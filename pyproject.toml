@@ -1,6 +1,6 @@
 [project]
 name = "yalexs-ble-credentials"
-version = "0.1.0"
+version = "0.2.0"
 description = "PIN calls for Yale and August locks over yalexs-ble"
 authors = [{ name = "Michaelp1742" }]
 license = "Apache-2.0"
