@@ -54,4 +54,4 @@ repos:
         additional_dependencies:
           - "pytest>=9.2"
           - "pytest-asyncio>=1.4.1"
-          - "yalexs-ble @ git+file:///home/michael/projects/home-assistant/yalexs-ble@e6a519d1c8cc6c16ca60d8c1ea84dada482a1094"
+          - "yalexs-ble @ git+https://github.com/michaelp1742/yalexs-ble.git@e6a519d1c8cc6c16ca60d8c1ea84dada482a1094"
