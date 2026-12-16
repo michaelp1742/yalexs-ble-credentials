@@ -775,14 +775,25 @@ async def test_result_0x01_raises_keycode_error(
 
 
 @pytest.mark.asyncio
-async def test_clear_keycode_keeps_an_unknown_error_as_an_int() -> None:
+@pytest.mark.parametrize(
+    ("call", "args", "command"),
+    [
+        pytest.param(clear_keycode, (5,), KeycodeCommand.KEYCODE_CLEAR, id="clear"),
+        pytest.param(
+            clear_all_keycodes, (), KeycodeCommand.KEYCODE_CLEAR_ALL, id="clear-all"
+        ),
+    ],
+)
+async def test_clear_keycode_and_clear_all_keycodes_keep_an_unknown_error_as_an_int(
+    call: Call, args: tuple[Any, ...], command: KeycodeCommand
+) -> None:
     with (
         _lock_answering(_answer(0x7F)) as (push_lock, _session, _client),
         pytest.raises(KeycodeError) as raised,
     ):
-        await clear_keycode(push_lock, 5)
+        await call(push_lock, *args)
 
-    assert raised.value.command is KeycodeCommand.KEYCODE_CLEAR
+    assert raised.value.command is command
     assert raised.value.error == 0x7F
     assert not isinstance(raised.value.error, OperationError)
 
@@ -903,12 +914,8 @@ async def test_a_reply_differing_in_a_compared_field_is_refused(
         ("Access", 0x0E),
         ("Commit", 0x04),
         ("Get", 0x06),
-        ("Clear", 0x04),
-        ("Clear", 0x0B),
-        ("Clear", 0x0D),
-        ("Clear-all", 0x04),
-        ("Clear-all", 0x08),
-        ("Clear-all", 0x0E),
+        *[("Clear", offset) for offset in range(0x04, 0x0F)],
+        *[("Clear-all", offset) for offset in range(0x04, 0x0F)],
         ("Schedule", 0x0D),
     ],
 )
@@ -1017,16 +1024,29 @@ async def test_a_reply_with_other_fields_leaves_the_wait_for_the_next_frame(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call", "args", "opcode"),
+    [
+        pytest.param(set_keycode, (1, "135790"), "KEYCODE_SET", id="set_keycode"),
+        pytest.param(
+            clear_all_keycodes, (), "KEYCODE_CLEAR_ALL", id="clear_all_keycodes"
+        ),
+    ],
+)
 async def test_an_unanswered_frame_raises_timeout_and_keeps_the_link(
+    call: Call,
+    args: tuple[Any, ...],
+    opcode: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    message = "Test Lock: lock did not answer set_keycode: no KEYCODE_SET reply"
+    name = call.__name__
+    message = f"Test Lock: lock did not answer {name}: no {opcode} reply"
     with (
         caplog.at_level(logging.DEBUG),
         _lock_answering(_unanswered) as (push_lock, _session, client),
         pytest.raises(TimeoutError) as raised,
     ):
-        await set_keycode(push_lock, 1, "135790")
+        await call(push_lock, *args)
 
     assert str(raised.value) == message
     assert isinstance(raised.value.__cause__, TimeoutError)
@@ -1034,7 +1054,7 @@ async def test_an_unanswered_frame_raises_timeout_and_keeps_the_link(
     assert len(_written(client)) == 1
     client.disconnect.assert_not_awaited()
     assert _failure_lines(caplog) == [
-        (logging.DEBUG, f"Test Lock: set_keycode failed: TimeoutError: {message}")
+        (logging.DEBUG, f"Test Lock: {name} failed: TimeoutError: {message}")
     ]
 
 
@@ -1254,9 +1274,18 @@ async def test_a_re_run_pauses_after_a_disconnect_or_a_dbus_error_only(
     assert sleep.await_args_list == [mock_call(0.25)] * _LOST_LINK_RERUNS * pauses
 
 
+_STOP_CALLS = [
+    param for param in _CALLS if param.id in ("clear_keycode", "clear_all_keycodes")
+]
+
+
 @pytest.mark.asyncio
-async def test_a_stop_before_a_later_run_is_unknown() -> None:
-    stopped = NotRunningError("Test Lock: clear_keycode not possible")
+@pytest.mark.parametrize(("call", "args"), _STOP_CALLS)
+async def test_a_stop_before_a_later_run_is_unknown(
+    call: Call, args: tuple[Any, ...]
+) -> None:
+    name = call.__name__
+    stopped = NotRunningError(f"Test Lock: {name} not possible")
     with (
         _leases(_after(DisconnectedError("link lost")), _before(stopped)) as (
             push_lock,
@@ -1265,10 +1294,10 @@ async def test_a_stop_before_a_later_run_is_unknown() -> None:
         ),
         pytest.raises(ResultUnknownError) as raised,
     ):
-        await clear_keycode(push_lock, 1)
+        await call(push_lock, *args)
 
     assert str(raised.value) == (
-        "Test Lock: stopped during clear_keycode; its result is unknown"
+        f"Test Lock: stopped during {name}; its result is unknown"
     )
     assert raised.value.__cause__ is stopped
     assert leases.await_count == 2
@@ -1299,26 +1328,56 @@ async def test_set_keycode_runs_again_from_its_first_frame_on_a_new_link(
 
 
 @pytest.mark.asyncio
-async def test_a_call_after_a_call_stopped_in_flight_is_not_running() -> None:
+@pytest.mark.parametrize(("call", "args"), _STOP_CALLS)
+async def test_a_call_after_a_call_stopped_in_flight_is_not_running(
+    call: Call, args: tuple[Any, ...]
+) -> None:
     """Its first run raises NotRunningError as it is."""
     with (
         _no_pause(),
         _lock_answering(_LinkLost(stop=True)) as (push_lock, _session, client),
     ):
         with pytest.raises(ResultUnknownError):
-            await clear_keycode(push_lock, 1)
+            await call(push_lock, *args)
         with pytest.raises(NotRunningError) as raised:
-            await clear_keycode(push_lock, 1)
+            await call(push_lock, *args)
 
         push_lock._ensure_connected.assert_awaited_once()  # type: ignore[attr-defined]
     assert str(raised.value) == (
-        "Test Lock: clear_keycode not possible because not running"
+        f"Test Lock: {call.__name__} not possible because not running"
     )
     assert len(_written(client)) == 1
 
 
 @pytest.mark.asyncio
-async def test_a_call_stopped_during_the_connect_of_its_re_run_is_unknown() -> None:
+@pytest.mark.parametrize(("call", "args"), _STOP_CALLS)
+async def test_a_call_stopped_during_its_first_connect_is_not_running(
+    call: Call, args: tuple[Any, ...]
+) -> None:
+    with _lock_answering() as (push_lock, _session, client):
+        ensure_connected: AsyncMock = push_lock._ensure_connected  # type: ignore[assignment]
+        connect = ensure_connected.side_effect
+
+        async def stopped_while_connecting() -> Lock:
+            push_lock._running = False
+            return await connect()
+
+        ensure_connected.side_effect = stopped_while_connecting
+        with pytest.raises(NotRunningError) as raised:
+            await call(push_lock, *args)
+
+        ensure_connected.assert_awaited_once()
+    assert str(raised.value) == (
+        f"Test Lock: {call.__name__} not possible because not running"
+    )
+    assert not _written(client)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("call", "args"), _STOP_CALLS)
+async def test_a_call_stopped_during_the_connect_of_its_re_run_is_unknown(
+    call: Call, args: tuple[Any, ...]
+) -> None:
     with (
         _no_pause(),
         _lock_answering(_LinkLost()) as (push_lock, _session, client),
@@ -1336,10 +1395,10 @@ async def test_a_call_stopped_during_the_connect_of_its_re_run_is_unknown() -> N
 
         ensure_connected.side_effect = stopped_while_reconnecting
         with pytest.raises(ResultUnknownError) as raised:
-            await clear_keycode(push_lock, 1)
+            await call(push_lock, *args)
 
     assert str(raised.value) == (
-        "Test Lock: stopped during clear_keycode; its result is unknown"
+        f"Test Lock: stopped during {call.__name__}; its result is unknown"
     )
     assert isinstance(raised.value.__cause__, NotRunningError)
     assert connects_made == 2
