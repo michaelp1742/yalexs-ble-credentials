@@ -308,8 +308,17 @@ async def test_a_pin_that_is_not_1_to_14_digits_is_refused_before_connecting(
     assert not caplog.records
 
 
+# Each call that takes a credential type, then set_keycode and clear_keycode given a
+# PIN that is not digits as well: the credential type is checked before the PIN.
+_BAD_CREDENTIAL_TYPE_CALLS = [
+    *_CREDENTIAL_TYPE_CALLS,
+    pytest.param(set_keycode, (1, "12a4"), id="set_keycode-pin-not-digits"),
+    pytest.param(clear_keycode, (1, "12a4"), id="clear_keycode-pin-not-digits"),
+]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("call", "args"), _CREDENTIAL_TYPE_CALLS)
+@pytest.mark.parametrize(("call", "args"), _BAD_CREDENTIAL_TYPE_CALLS)
 @pytest.mark.parametrize(
     ("credential_type", "error", "message"),
     [

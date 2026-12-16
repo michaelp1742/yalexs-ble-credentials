@@ -360,8 +360,8 @@ async def clear_keycode(
     """Clear a keypad slot; the PIN field is pin, or seven 0xFF when pin is None."""
     _require_lease(push_lock, "clear_keycode")
     _validate_keycode_slot(slot)
-    encoded = b"\xff" * _KEYCODE_PIN_BYTES if pin is None else _encode_keycode_pin(pin)
     _validate_credential_type(credential_type)
+    encoded = b"\xff" * _KEYCODE_PIN_BYTES if pin is None else _encode_keycode_pin(pin)
     command = _keycode_slot_command(
         KeycodeCommand.KEYCODE_CLEAR, encoded, slot, credential_type
     )
@@ -392,8 +392,8 @@ async def set_keycode(
     """
     _require_lease(push_lock, "set_keycode")
     _validate_keycode_slot(slot)
-    encoded = _encode_keycode_pin(pin)
     _validate_credential_type(credential_type)
+    encoded = _encode_keycode_pin(pin)
     _validate_keycode_access(access_type, start_time, end_time)
     set_command = _command(KeycodeCommand.KEYCODE_SET)
     set_command[0x04:0x0B] = encoded
