@@ -1084,10 +1084,10 @@ lru-dict = ">=1.1.4"
 [package.source]
 type = "git"
 url = "https://github.com/michaelp1742/yalexs-ble.git"
-reference = "e6a519d1c8cc6c16ca60d8c1ea84dada482a1094"
-resolved_reference = "e6a519d1c8cc6c16ca60d8c1ea84dada482a1094"
+reference = "72cbedeeeffb12e819c4715e687f1194f49d4b88"
+resolved_reference = "72cbedeeeffb12e819c4715e687f1194f49d4b88"
 
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11,<3.16"
-content-hash = "a943dfba3be14abec9582eba9966eff6ef87db0350d94e0b2909dd3e4391917d"
+content-hash = "545a1febee4e463b1f2b017cb29b0b398a628e4613053bccd8b355e72b5a3da3"

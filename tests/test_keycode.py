@@ -156,6 +156,7 @@ def _lock_answering(
             lock._lock,
             lock._disconnected_futures,
             lock._failed_write_disconnects,
+            lock._closing,
             lock._internal_state_callback,
         )
         session.cipher_encrypt = MagicMock(update=bytes)
