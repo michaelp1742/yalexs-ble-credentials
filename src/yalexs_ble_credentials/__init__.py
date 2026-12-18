@@ -29,7 +29,7 @@ _LOGGER = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 __all__ = [
     "KEYCODE_CREDENTIAL_ALL",
